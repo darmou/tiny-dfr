@@ -465,6 +465,14 @@ impl Button {
             _ => {}
         }
     }
+    fn slider_muted(&self) -> bool {
+        matches!(&self.image, ButtonImage::VolumeSlider { muted, .. } if *muted)
+    }
+    fn set_slider_muted(&mut self, m: bool) {
+        if let ButtonImage::VolumeSlider { muted, .. } = &mut self.image {
+            *muted = m;
+        }
+    }
     fn needs_faster_refresh(&self) -> bool {
         match &self.image {
             ButtonImage::Time(items, _) => items.iter().any(|item| {
@@ -612,20 +620,25 @@ impl Button {
                     draw_speaker(c, button_left_edge + 10.0, cy, track_h * 1.3, 0);
                     draw_speaker(c, button_left_edge + bw - 82.0, cy, track_h * 1.6, 2);
                     draw_close_button(c, button_left_edge + bw - 18.0, cy);
+                    if *muted {
+                        // diagonal slash over the left speaker, like the collapsed icon
+                        let sx = button_left_edge + 10.0;
+                        c.set_source_rgb(1.0, 1.0, 1.0);
+                        c.set_line_width(2.0);
+                        c.move_to(sx - 4.0, cy - track_h);
+                        c.line_to(sx + track_h * 1.3 + 4.0, cy + track_h);
+                        c.stroke();
+                    }
                     // track between the flanks
                     let x0 = button_left_edge + 42.0;
                     let x1 = button_left_edge + bw - 88.0;
                     c.set_source_rgb(0.35, 0.35, 0.35);
                     slider_round_rect(c, x0, cy - track_h / 2.0, x1 - x0, track_h);
-                    // fill, dimmed while muted
-                    let frac = level.clamp(0.0, 1.0);
+                    // muted renders as zero: knob parked at the left edge
+                    let frac = if *muted { 0.0 } else { level.clamp(0.0, 1.0) };
                     let fill_w = (x1 - x0) * frac;
                     if fill_w > 0.5 {
-                        if *muted {
-                            c.set_source_rgb(0.55, 0.55, 0.55);
-                        } else {
-                            c.set_source_rgb(1.0, 1.0, 1.0);
-                        }
+                        c.set_source_rgb(1.0, 1.0, 1.0);
                         slider_round_rect(c, x0, cy - track_h / 2.0, fill_w, track_h);
                     }
                     // knob at the fill edge
@@ -1146,6 +1159,10 @@ fn toggle_mute() {
     let _ = wpctl(&["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]);
 }
 
+fn unmute() {
+    let _ = wpctl(&["set-mute", "@DEFAULT_AUDIO_SINK@", "0"]);
+}
+
 fn emit<F>(uinput: &mut UInputHandle<F>, ty: EventKind, code: u16, value: i32)
 where
     F: AsRawFd,
@@ -1475,6 +1492,11 @@ fn real_main(drm: &mut DrmBackend) {
                                             if button.is_brightness() {
                                                 backlight::set_display_brightness(frac);
                                             } else {
+                                                // dragging up from mute unmutes
+                                                if button.slider_muted() && frac > 0.0 {
+                                                    unmute();
+                                                    button.set_slider_muted(false);
+                                                }
                                                 set_volume_pct(frac * 100.0);
                                             }
                                         }
@@ -1523,6 +1545,7 @@ fn real_main(drm: &mut DrmBackend) {
                                         0 => {
                                             if !moved {
                                                 let is_bright = button.is_brightness();
+                                                let was_muted = button.slider_muted();
                                                 let frac = layers[active_layer]
                                                     .button_geom(width, btn)
                                                     .map(|(le, bw)| {
@@ -1533,6 +1556,12 @@ fn real_main(drm: &mut DrmBackend) {
                                                     if is_bright {
                                                         backlight::set_display_brightness(frac);
                                                     } else {
+                                                        if was_muted && frac > 0.0 {
+                                                            unmute();
+                                                            layers[active_layer].buttons[btn]
+                                                                .1
+                                                                .set_slider_muted(false);
+                                                        }
                                                         set_volume_pct(frac * 100.0);
                                                     }
                                                 }
