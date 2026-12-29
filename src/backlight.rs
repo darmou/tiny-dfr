@@ -148,3 +148,43 @@ impl BacklightManager {
         self.current_bl
     }
 }
+
+/// Display backlight level as 0..=1, or None when unavailable.
+pub fn display_brightness() -> Option<f64> {
+    let path = find_display_backlight().ok()?;
+    let cur = fs::read_to_string(path.join("brightness"))
+        .ok()?
+        .trim()
+        .parse::<f64>()
+        .ok()?;
+    let max = fs::read_to_string(path.join("max_brightness"))
+        .ok()?
+        .trim()
+        .parse::<f64>()
+        .ok()?;
+    if max <= 0.0 {
+        return None;
+    }
+    Some((cur / max).clamp(0.0, 1.0))
+}
+
+/// Set display backlight to a 0..=1 fraction. Returns false on failure.
+pub fn set_display_brightness(frac: f64) -> bool {
+    let Ok(path) = find_display_backlight() else {
+        return false;
+    };
+    let max = match fs::read_to_string(path.join("max_brightness")) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    let max = match max.trim().parse::<u32>() {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    let value = (frac.clamp(0.0, 1.0) * max as f64).round() as u32;
+    OpenOptions::new()
+        .write(true)
+        .open(path.join("brightness"))
+        .and_then(|mut f| f.write_all(format!("{}\n", value).as_bytes()))
+        .is_ok()
+}

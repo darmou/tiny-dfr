@@ -75,10 +75,11 @@ pub struct ButtonConfig {
     pub theme: Option<String>,
     pub time: Option<String>,
     pub battery: Option<String>,
+    pub slider: Option<String>,
     pub locale: Option<String>,
     #[serde(deserialize_with = "array_or_single", default)]
     pub action: Vec<Key>,
-    pub stretch: Option<usize>,
+    pub stretch: Option<f64>,
     pub icon_width: Option<i32>,
     pub icon_height: Option<i32>,
 }
@@ -131,6 +132,7 @@ fn load_config(width: u16) -> (Config, [FunctionLayer; 2]) {
                     time: None,
                     locale: None,
                     battery: None,
+                    slider: None,
                     icon_width: None,
                     icon_height: None,
                 },

@@ -26,7 +26,7 @@ use nix::{
         signal::{SigSet, Signal},
     },
 };
-use privdrop::PrivDrop;
+// use privdrop::PrivDrop; // local fork: daemon stays root so wpctl can reach the user's PipeWire session
 use std::{
     cmp::min,
     collections::HashMap,
@@ -37,6 +37,7 @@ use std::{
     },
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
+    process::Command,
     time::{Duration, Instant},
 };
 use udev::MonitorBuilder;
@@ -94,6 +95,10 @@ enum ButtonImage {
     Bitmap(ImageSurface),
     Time(Vec<ChronoItem<'static>>, Locale),
     Battery(String, BatteryIconMode, BatteryImages),
+    /// macOS-style volume slider: fill level 0..=1 and mute state.
+    VolumeSlider { level: f64, muted: bool, collapsed: bool, icon: Option<Handle> },
+    /// Brightness slider: fill level 0..=1, same interaction as volume.
+    BrightnessSlider { level: f64, collapsed: bool },
     Spacer,
 }
 
@@ -250,7 +255,13 @@ fn get_battery_state(battery: &str) -> (u32, BatteryState) {
 
 impl Button {
     fn with_config(cfg: ButtonConfig) -> Button {
-        if let Some(text) = cfg.text {
+        if let Some(slider) = cfg.slider {
+            match slider.as_str() {
+                "volume" => Button::new_volume_slider(),
+                "brightness" => Button::new_brightness_slider(),
+                other => panic!("invalid slider, accepted: volume, brightness (got {other})"),
+            }
+        } else if let Some(text) = cfg.text {
             Button::new_text(text, cfg.action)
         } else if let Some(icon) = cfg.icon {
             Button::new_icon(
@@ -278,6 +289,39 @@ impl Button {
             active: false,
             changed: false,
             image: ButtonImage::Spacer,
+            icon_width: 0.0,
+            icon_height: 0.0,
+        }
+    }
+    fn new_brightness_slider() -> Button {
+        Button {
+            action: vec![],
+            active: false,
+            changed: false,
+            image: ButtonImage::BrightnessSlider {
+                level: 0.0,
+                collapsed: true,
+            },
+            icon_width: 0.0,
+            icon_height: 0.0,
+        }
+    }
+    fn new_volume_slider() -> Button {
+        Button {
+            action: vec![],
+            active: false,
+            changed: false,
+            image: ButtonImage::VolumeSlider {
+                level: 0.0,
+                muted: false,
+                // starts compact: just the speaker icon; tapping reveals the slider
+                collapsed: true,
+                // the stock volume_up SVG when available, cairo glyph otherwise
+                icon: match try_load_image("volume_up", None::<&str>, 48, 48) {
+                    Ok(ButtonImage::Svg(h)) => Some(h),
+                    _ => None,
+                },
+            },
             icon_width: 0.0,
             icon_height: 0.0,
         }
@@ -388,6 +432,37 @@ impl Button {
             image: ButtonImage::Time(format_items, locale),
             icon_width: 0.0,
             icon_height: 0.0,
+        }
+    }
+    /// True for the volume and brightness slider widgets.
+    fn is_slider(&self) -> bool {
+        matches!(
+            self.image,
+            ButtonImage::VolumeSlider { .. } | ButtonImage::BrightnessSlider { .. }
+        )
+    }
+    fn is_brightness(&self) -> bool {
+        matches!(self.image, ButtonImage::BrightnessSlider { .. })
+    }
+    fn slider_collapsed(&self) -> bool {
+        match &self.image {
+            ButtonImage::VolumeSlider { collapsed, .. }
+            | ButtonImage::BrightnessSlider { collapsed, .. } => *collapsed,
+            _ => false,
+        }
+    }
+    fn toggle_slider_collapse(&mut self) {
+        match &mut self.image {
+            ButtonImage::VolumeSlider { collapsed, .. }
+            | ButtonImage::BrightnessSlider { collapsed, .. } => *collapsed = !*collapsed,
+            _ => {}
+        }
+    }
+    fn set_slider_level(&mut self, frac: f64) {
+        match &mut self.image {
+            ButtonImage::VolumeSlider { level, .. }
+            | ButtonImage::BrightnessSlider { level, .. } => *level = frac,
+            _ => {}
         }
     }
     fn needs_faster_refresh(&self) -> bool {
@@ -509,6 +584,111 @@ impl Button {
                     c.show_text(&percent_str).unwrap();
                 }
             }
+            ButtonImage::VolumeSlider { level, muted, collapsed, icon } => {
+                let bw = button_width as f64;
+                let cy = y_shift + height as f64 / 2.0;
+                let track_h = (height as f64 * 0.16).max(8.0);
+                c.set_source_rgb(1.0, 1.0, 1.0);
+                if *collapsed {
+                    // compact button: the stock speaker SVG at icon size,
+                    // cairo glyph only as fallback
+                    let s = 48.0f64;
+                    let x0 = button_left_edge + (bw - s) / 2.0;
+                    let y0 = cy - s / 2.0;
+                    if let Some(handle) = icon {
+                        handle.render_document(c, &Rectangle::new(x0, y0, s, s)).unwrap();
+                    } else {
+                        draw_speaker(c, x0 + 6.0, cy, 36.0, 0);
+                    }
+                    if *muted {
+                        c.set_source_rgb(1.0, 1.0, 1.0);
+                        c.set_line_width(2.0);
+                        c.move_to(x0 + 4.0, cy - 12.0);
+                        c.line_to(x0 + 44.0, cy + 12.0);
+                        c.stroke();
+                    }
+                } else {
+                    // small speaker left, full speaker right, close glyph far right
+                    draw_speaker(c, button_left_edge + 10.0, cy, track_h * 1.3, 0);
+                    draw_speaker(c, button_left_edge + bw - 82.0, cy, track_h * 1.6, 2);
+                    draw_close_button(c, button_left_edge + bw - 18.0, cy);
+                    // track between the flanks
+                    let x0 = button_left_edge + 42.0;
+                    let x1 = button_left_edge + bw - 88.0;
+                    c.set_source_rgb(0.35, 0.35, 0.35);
+                    slider_round_rect(c, x0, cy - track_h / 2.0, x1 - x0, track_h);
+                    // fill, dimmed while muted
+                    let frac = level.clamp(0.0, 1.0);
+                    let fill_w = (x1 - x0) * frac;
+                    if fill_w > 0.5 {
+                        if *muted {
+                            c.set_source_rgb(0.55, 0.55, 0.55);
+                        } else {
+                            c.set_source_rgb(1.0, 1.0, 1.0);
+                        }
+                        slider_round_rect(c, x0, cy - track_h / 2.0, fill_w, track_h);
+                    }
+                    // knob at the fill edge
+                    c.set_source_rgb(1.0, 1.0, 1.0);
+                    c.arc(
+                        x0 + fill_w,
+                        cy,
+                        track_h * 0.85,
+                        0.0,
+                        std::f64::consts::PI * 2.0,
+                    );
+                    c.fill().unwrap();
+                }
+            }
+            ButtonImage::BrightnessSlider { level, collapsed } => {
+                let bw = button_width as f64;
+                let cy = y_shift + height as f64 / 2.0;
+                let track_h = (height as f64 * 0.16).max(8.0);
+                c.set_source_rgb(1.0, 1.0, 1.0);
+                if *collapsed {
+                    // compact button: sun glyph matched to the media icons'
+                    // visual weight (~36px total incl. rays)
+                    let cx = button_left_edge + bw / 2.0;
+                    draw_sun(c, cx, cy, 9.0, 6);
+                } else {
+                    // few-ray sun left, full-ray sun right, close button far right
+                    draw_sun(
+                        c,
+                        button_left_edge + 10.0 + track_h * 0.65,
+                        cy,
+                        track_h * 0.65,
+                        3,
+                    );
+                    draw_sun(
+                        c,
+                        button_left_edge + bw - 82.0 + track_h * 0.8,
+                        cy,
+                        track_h * 0.8,
+                        8,
+                    );
+                    draw_close_button(c, button_left_edge + bw - 18.0, cy);
+                    // track between the flanks
+                    let x0 = button_left_edge + 42.0;
+                    let x1 = button_left_edge + bw - 88.0;
+                    c.set_source_rgb(0.35, 0.35, 0.35);
+                    slider_round_rect(c, x0, cy - track_h / 2.0, x1 - x0, track_h);
+                    let frac = level.clamp(0.0, 1.0);
+                    let fill_w = (x1 - x0) * frac;
+                    if fill_w > 0.5 {
+                        c.set_source_rgb(1.0, 1.0, 1.0);
+                        slider_round_rect(c, x0, cy - track_h / 2.0, fill_w, track_h);
+                    }
+                    c.set_source_rgb(1.0, 1.0, 1.0);
+                    c.arc(
+                        x0 + fill_w,
+                        cy,
+                        track_h * 0.85,
+                        0.0,
+                        std::f64::consts::PI * 2.0,
+                    );
+                    c.fill().unwrap();
+                }
+            }
             ButtonImage::Spacer => (),
         }
     }
@@ -541,9 +721,15 @@ impl Button {
 pub struct FunctionLayer {
     displays_time: bool,
     displays_battery: bool,
-    buttons: Vec<(usize, Button)>,
-    virtual_button_count: usize,
+    buttons: Vec<(f64, Button)>,
+    virtual_button_count: f64,
     faster_refresh: bool,
+    has_slider: bool,
+    has_brightness: bool,
+    /// Configured stretch of the slider button when expanded.
+    slider_stretch: f64,
+    /// Configured stretch of every button, aligned with `buttons`.
+    base_stretches: Vec<f64>,
 }
 
 impl FunctionLayer {
@@ -552,30 +738,70 @@ impl FunctionLayer {
             panic!("Invalid configuration, layer has 0 buttons");
         }
 
-        let mut virtual_button_count = 0;
         let displays_time = cfg.iter().any(|cfg| cfg.time.is_some());
         let displays_battery = cfg.iter().any(|cfg| cfg.battery.is_some());
-        let buttons = cfg
-            .into_iter()
-            .scan(&mut virtual_button_count, |state, cfg| {
-                let i = **state;
-                let mut stretch = cfg.stretch.unwrap_or(1);
-                if stretch < 1 {
-                    println!("Stretch value must be at least 1, setting to 1.");
-                    stretch = 1;
-                }
-                **state += stretch;
-                Some((i, Button::with_config(cfg)))
-            })
-            .collect::<Vec<_>>();
+        let has_slider = cfg.iter().any(|cfg| cfg.slider.is_some());
+        let has_brightness = cfg
+            .iter()
+            .any(|cfg| cfg.slider.as_deref() == Some("brightness"));
+        let slider_stretch = cfg
+            .iter()
+            .find(|cfg| cfg.slider.is_some())
+            .and_then(|cfg| cfg.stretch)
+            .unwrap_or(1.0)
+            .max(1.0);
+        let mut buttons = Vec::new();
+        let mut base_stretches = Vec::new();
+        let mut virtual_button_count = 0.0f64;
+        for cfg in cfg {
+            let mut stretch = cfg.stretch.unwrap_or(1.0);
+            if stretch < 1.0 {
+                println!("Stretch value must be at least 1, setting to 1.");
+                stretch = 1.0;
+            }
+            base_stretches.push(stretch);
+            buttons.push((virtual_button_count, Button::with_config(cfg)));
+            virtual_button_count += stretch;
+        }
         let faster_refresh = buttons.iter().any(|(_, b)| b.needs_faster_refresh());
-        FunctionLayer {
+        let mut layer = FunctionLayer {
             displays_time,
             displays_battery,
             buttons,
             virtual_button_count,
             faster_refresh,
+            has_slider,
+            has_brightness,
+            slider_stretch,
+            base_stretches,
+        };
+        // A collapsed slider occupies one slot; lay the buttons out accordingly.
+        layer.recompute();
+        layer
+    }
+
+    /// Re-assign button start indices and the virtual count for the slider's
+    /// current collapsed/expanded state.
+    fn recompute(&mut self) {
+        let mut start = 0.0f64;
+        let mut count = 0.0f64;
+        for i in 0..self.buttons.len() {
+            let stretch = match &self.buttons[i].1.image {
+                ButtonImage::VolumeSlider { collapsed, .. }
+                | ButtonImage::BrightnessSlider { collapsed, .. } => {
+                    if *collapsed {
+                        1.0
+                    } else {
+                        self.slider_stretch
+                    }
+                }
+                _ => self.base_stretches[i],
+            };
+            self.buttons[i].0 = start;
+            start += stretch;
+            count += stretch;
         }
+        self.virtual_button_count = count;
     }
     fn draw(
         &mut self,
@@ -599,10 +825,9 @@ impl FunctionLayer {
         } else {
             0
         };
-        let virtual_button_width = ((width - pixel_shift_width as i32)
-            - (BUTTON_SPACING_PX * (self.virtual_button_count - 1) as i32))
-            as f64
-            / self.virtual_button_count as f64;
+        let virtual_button_width = ((width - pixel_shift_width as i32) as f64
+            - (BUTTON_SPACING_PX as f64 * (self.virtual_button_count - 1.0)))
+            / self.virtual_button_count;
         let radius = 8.0f64;
         let bot = (height as f64) * 0.15;
         let top = (height as f64) * 0.85;
@@ -634,7 +859,7 @@ impl FunctionLayer {
                 + (pixel_shift_width / 2) as f64;
 
             let button_width = virtual_button_width
-                + ((end - start - 1) as f64 * (virtual_button_width + BUTTON_SPACING_PX as f64))
+                + ((end - start - 1.0) as f64 * (virtual_button_width + BUTTON_SPACING_PX as f64))
                     .floor();
 
             let color = if button.active {
@@ -717,14 +942,14 @@ impl FunctionLayer {
 
     fn hit(&self, width: u16, height: u16, x: f64, y: f64, i: Option<usize>) -> Option<usize> {
         let virtual_button_width =
-            (width as i32 - (BUTTON_SPACING_PX * (self.virtual_button_count - 1) as i32)) as f64
-                / self.virtual_button_count as f64;
+            (width as f64 - (BUTTON_SPACING_PX as f64 * (self.virtual_button_count - 1.0)))
+                / self.virtual_button_count;
 
         let i = i.unwrap_or_else(|| {
-            let virtual_i = (x / (width as f64 / self.virtual_button_count as f64)) as usize;
+            let virtual_i = (x / (width as f64 / self.virtual_button_count)) as usize;
             self.buttons
                 .iter()
-                .position(|(start, _)| *start > virtual_i)
+                .position(|(start, _)| *start > virtual_i as f64)
                 .unwrap_or(self.buttons.len())
                 - 1
         });
@@ -742,7 +967,7 @@ impl FunctionLayer {
         let left_edge = (start as f64 * (virtual_button_width + BUTTON_SPACING_PX as f64)).floor();
 
         let button_width = virtual_button_width
-            + ((end - start - 1) as f64 * (virtual_button_width + BUTTON_SPACING_PX as f64))
+            + ((end - start - 1.0) as f64 * (virtual_button_width + BUTTON_SPACING_PX as f64))
                 .floor();
 
         if x < left_edge
@@ -754,6 +979,41 @@ impl FunctionLayer {
         }
 
         Some(i)
+    }
+
+    /// (left_edge, width) of button i, same coordinate space as hit().
+    fn button_geom(&self, width: u16, i: usize) -> Option<(f64, f64)> {
+        if i >= self.buttons.len() {
+            return None;
+        }
+        let virtual_button_width =
+            (width as f64 - (BUTTON_SPACING_PX as f64 * (self.virtual_button_count - 1.0)))
+                / self.virtual_button_count;
+        let start = self.buttons[i].0;
+        let end = if i + 1 < self.buttons.len() {
+            self.buttons[i + 1].0 as f64
+        } else {
+            self.virtual_button_count as f64
+        };
+        let left_edge = (start * (virtual_button_width + BUTTON_SPACING_PX as f64)).floor();
+        let button_width = virtual_button_width
+            + ((end - start - 1.0) * (virtual_button_width + BUTTON_SPACING_PX as f64)).floor();
+        Some((left_edge, button_width))
+    }
+
+    /// Zone of a slider button at touch x: 0 track, 1 left icon, 2 right icon, 3 close.
+    fn slider_zone(&self, width: u16, i: usize, x: f64) -> Option<u8> {
+        let (left_edge, bw) = self.button_geom(width, i)?;
+        let rel = x - left_edge;
+        if rel <= 36.0 {
+            Some(1)
+        } else if rel >= bw - 30.0 {
+            Some(3)
+        } else if rel >= bw - 82.0 {
+            Some(2)
+        } else {
+            Some(0)
+        }
     }
 }
 
@@ -774,6 +1034,116 @@ impl LibinputInterface for Interface {
     fn close_restricted(&mut self, fd: OwnedFd) {
         _ = File::from(fd);
     }
+}
+
+/// Rounded-rect fill helper for the volume slider track and fill.
+fn slider_round_rect(c: &Context, x: f64, y: f64, w: f64, h: f64) {
+    let r = (h / 2.0).min(w / 2.0);
+    c.new_sub_path();
+    c.arc(x + w - r, y + r, r, (-90.0f64).to_radians(), 0.0f64.to_radians());
+    c.arc(x + w - r, y + h - r, r, 0.0f64.to_radians(), 90.0f64.to_radians());
+    c.arc(x + r, y + h - r, r, 90.0f64.to_radians(), 180.0f64.to_radians());
+    c.arc(x + r, y + r, r, 180.0f64.to_radians(), 270.0f64.to_radians());
+    c.close_path();
+    c.fill().unwrap();
+}
+
+/// Pressable close button: filled circle with an x inside, centered at (cx, cy).
+fn draw_close_button(c: &Context, cx: f64, cy: f64) {
+    let cr = 11.0;
+    c.set_source_rgb(0.25, 0.25, 0.25);
+    c.new_sub_path();
+    c.arc(cx, cy, cr, 0.0, std::f64::consts::PI * 2.0);
+    c.fill().unwrap();
+    c.set_source_rgb(1.0, 1.0, 1.0);
+    c.set_line_width(2.0);
+    c.new_sub_path();
+    c.arc(cx, cy, cr, 0.0, std::f64::consts::PI * 2.0);
+    c.stroke().unwrap();
+    let gr = 4.0;
+    c.move_to(cx - gr, cy - gr);
+    c.line_to(cx + gr, cy + gr);
+    c.move_to(cx + gr, cy - gr);
+    c.line_to(cx - gr, cy + gr);
+    c.stroke();
+}
+
+/// Sun glyph: filled disc with `rays` spokes around it, centered at (cx, cy).
+fn draw_sun(c: &Context, cx: f64, cy: f64, r: f64, rays: usize) {
+    c.set_source_rgb(1.0, 1.0, 1.0);
+    c.new_sub_path();
+    c.arc(cx, cy, r, 0.0, std::f64::consts::PI * 2.0);
+    c.fill().unwrap();
+    c.set_line_width(2.0);
+    for i in 0..rays {
+        let a = (i as f64) * std::f64::consts::PI * 2.0 / (rays as f64);
+        c.new_sub_path();
+        c.move_to(cx + a.cos() * r * 1.35, cy + a.sin() * r * 1.35);
+        c.line_to(cx + a.cos() * r * 2.0, cy + a.sin() * r * 2.0);
+        c.stroke();
+    }
+}
+
+/// Speaker glyph: box + cone, with `waves` sound arcs to the right.
+fn draw_speaker(c: &Context, x: f64, cy: f64, h: f64, waves: usize) {
+    let s = h;
+    c.rectangle(x, cy - s / 4.0, s / 2.0, s / 2.0);
+    c.fill().unwrap();
+    c.new_sub_path();
+    c.move_to(x + s / 2.0, cy - s / 4.0);
+    c.line_to(x + s, cy - s * 0.7);
+    c.line_to(x + s, cy + s * 0.7);
+    c.close_path();
+    c.fill().unwrap();
+    if waves > 0 {
+        c.set_line_width(2.0);
+        for i in 0..waves {
+            let r = s * (0.55 + 0.4 * i as f64);
+            c.new_sub_path();
+            c.arc(x + s, cy, r, (-40.0f64).to_radians(), 40.0f64.to_radians());
+            c.stroke().unwrap();
+        }
+    }
+}
+
+/// The user's runtime dir, needed for wpctl to find the PipeWire session.
+fn runtime_dir() -> String {
+    std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/1000".to_string())
+}
+
+fn wpctl(args: &[&str]) -> Option<std::process::Output> {
+    Command::new("wpctl")
+        .args(args)
+        .env("XDG_RUNTIME_DIR", runtime_dir())
+        .output()
+        .ok()
+}
+
+/// (volume 0.0..=1.0+, muted) of the default sink, or None if unavailable.
+fn get_volume() -> Option<(f64, bool)> {
+    let out = wpctl(&["get-volume", "@DEFAULT_AUDIO_SINK@"])?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let muted = text.contains("[MUTED]");
+    let vol = text.split_whitespace().nth(1)?.parse::<f64>().ok()?;
+    Some((vol, muted))
+}
+
+fn set_volume_pct(pct: f64) {
+    let clamped = pct.clamp(0.0, 100.0);
+    let _ = wpctl(&[
+        "set-volume",
+        "-l",
+        "1.0",
+        "@DEFAULT_AUDIO_SINK@",
+        &format!("{clamped}%"),
+    ]);
+}
+
+fn toggle_mute() {
+    let _ = wpctl(&["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]);
 }
 
 fn emit<F>(uinput: &mut UInputHandle<F>, ty: EventKind, code: u16, value: i32)
@@ -847,14 +1217,17 @@ fn real_main(drm: &mut DrmBackend) {
     let mut pixel_shift = PixelShiftManager::new();
     let mut last = Instant::now();
 
-    // drop privileges to input and video group
-    let groups = ["input", "video"];
-
-    PrivDrop::default()
-        .user("nobody")
-        .group_list(&groups)
-        .apply()
-        .unwrap_or_else(|e| panic!("Failed to drop privileges: {}", e));
+    // NOTE (local fork): upstream drops privileges here to nobody with the
+    // input/video groups. This fork keeps running as root because reading and
+    // writing the session volume (wpctl -> PipeWire in /run/user/1000) needs
+    // access that nobody does not have (tested 2026-12-14). Restore the block
+    // below to re-harden, at the cost of a non-functional volume slider.
+    // let groups = ["input", "video"];
+    // PrivDrop::default()
+    //     .user("nobody")
+    //     .group_list(&groups)
+    //     .apply()
+    //     .unwrap_or_else(|e| panic!("Failed to drop privileges: {}", e));
 
     let mut surface =
         ImageSurface::create(Format::ARgb32, db_width as i32, db_height as i32).unwrap();
@@ -909,6 +1282,12 @@ fn real_main(drm: &mut DrmBackend) {
 
     let mut digitizer: Option<InputDevice> = None;
     let mut touches = HashMap::<u32, (usize, usize)>::new();
+    // volume slider drag state: seat slot -> (button index, moved)
+    // seat slot -> (button index, moved, zone): 0 track, 1 left icon, 2 right icon, 3 close
+    let mut slider_drag: HashMap<u32, (usize, bool, u8, f64)> = HashMap::new();
+    let mut last_vol_set = Instant::now() - Duration::from_secs(10);
+    let mut last_volume: Option<(f64, bool)> = None;
+    let mut last_brightness: Option<f64> = None;
     let mut last_redraw_ts = if layers[active_layer].faster_refresh {
         Local::now().second()
     } else {
@@ -917,6 +1296,7 @@ fn real_main(drm: &mut DrmBackend) {
     loop {
         if cfg_mgr.update_config(&mut cfg, &mut layers, width) {
             touches = HashMap::<u32, (usize, usize)>::new();
+            slider_drag.clear();
             active_layer = 0;
             needs_complete_redraw = true;
         }
@@ -928,6 +1308,41 @@ fn real_main(drm: &mut DrmBackend) {
             ((60 - now.second()) * 1000) as i32
         };
         let mut next_timeout_ms = min(ms_left, TIMEOUT_MS);
+
+        // Volume slider: keep the fill in sync with the session volume and
+        // wake often enough to feel live while the volume changes elsewhere.
+        if layers[active_layer].has_slider || layers[active_layer].has_brightness {
+            if layers[active_layer].has_slider {
+                if let Some((vol, muted)) = get_volume() {
+                    if last_volume != Some((vol, muted)) {
+                        last_volume = Some((vol, muted));
+                        for (_, button) in &mut layers[active_layer].buttons {
+                            if let ButtonImage::VolumeSlider { level, muted: m, .. } =
+                                &mut button.image
+                            {
+                                *level = vol;
+                                *m = muted;
+                            }
+                            button.changed = true;
+                        }
+                    }
+                }
+            }
+            if layers[active_layer].has_brightness {
+                if let Some(lvl) = backlight::display_brightness() {
+                    if last_brightness != Some(lvl) {
+                        last_brightness = Some(lvl);
+                        for (_, button) in &mut layers[active_layer].buttons {
+                            if let ButtonImage::BrightnessSlider { level, .. } = &mut button.image {
+                                *level = lvl;
+                            }
+                            button.changed = true;
+                        }
+                    }
+                }
+            }
+            next_timeout_ms = min(next_timeout_ms, 700);
+        }
 
         if cfg.enable_pixel_shift {
             let (pixel_shift_needs_redraw, pixel_shift_next_timeout_ms) = pixel_shift.update();
@@ -1023,12 +1438,52 @@ fn real_main(drm: &mut DrmBackend) {
                             let y = dn.y_transformed(height as u32);
                             if let Some(btn) = layers[active_layer].hit(width, height, x, y, None) {
                                 touches.insert(dn.seat_slot(), (active_layer, btn));
-                                layers[active_layer].buttons[btn]
-                                    .1
-                                    .set_active(&mut uinput, true);
+                                if layers[active_layer].buttons[btn].1.is_slider() {
+                                    let mut zone = layers[active_layer]
+                                        .slider_zone(width, btn, x)
+                                        .unwrap_or(0);
+                                    if layers[active_layer].buttons[btn].1.slider_collapsed() {
+                                        // collapsed: any tap toggles, no side effects
+                                        zone = 4;
+                                    }
+                                    slider_drag.insert(dn.seat_slot(), (btn, false, zone, x as f64));
+                                } else {
+                                    layers[active_layer].buttons[btn]
+                                        .1
+                                        .set_active(&mut uinput, true);
+                                }
                             }
                         }
                         TouchEvent::Motion(mtn) => {
+                            if let Some(entry) = slider_drag.get_mut(&mtn.seat_slot()) {
+                                let x = mtn.x_transformed(width as u32) as f64;
+                                if let Some((left_edge, bw)) =
+                                    layers[active_layer].button_geom(width, entry.0)
+                                {
+                                    entry.3 = x;
+                                    if entry.2 == 0 {
+                                        // only track movement counts as a drag;
+                                        // jitter on icons/close must not swallow taps
+                                        entry.1 = true;
+                                        let frac = ((x - left_edge - 42.0) / (bw - 130.0))
+                                            .clamp(0.0, 1.0);
+                                        let button = &mut layers[active_layer].buttons[entry.0].1;
+                                        let throttled =
+                                            last_vol_set.elapsed() >= Duration::from_millis(40);
+                                        if throttled {
+                                            last_vol_set = Instant::now();
+                                            if button.is_brightness() {
+                                                backlight::set_display_brightness(frac);
+                                            } else {
+                                                set_volume_pct(frac * 100.0);
+                                            }
+                                        }
+                                        button.set_slider_level(frac);
+                                        button.changed = true;
+                                    }
+                                }
+                                continue;
+                            }
                             if !touches.contains_key(&mtn.seat_slot()) {
                                 continue;
                             }
@@ -1042,6 +1497,52 @@ fn real_main(drm: &mut DrmBackend) {
                             layers[layer].buttons[btn].1.set_active(&mut uinput, hit);
                         }
                         TouchEvent::Up(up) => {
+                            if let Some((btn, moved, zone, down_x)) =
+                                slider_drag.remove(&up.seat_slot())
+                            {
+                                let button = &mut layers[active_layer].buttons[btn].1;
+                                if button.slider_collapsed() {
+                                    // tapping the compact button expands the slider
+                                    button.toggle_slider_collapse();
+                                    button.changed = true;
+                                    layers[active_layer].recompute();
+                                    needs_complete_redraw = true;
+                                } else {
+                                    match zone {
+                                        3 => {
+                                            button.toggle_slider_collapse();
+                                            button.changed = true;
+                                            layers[active_layer].recompute();
+                                            needs_complete_redraw = true;
+                                        }
+                                        1 | 2 => {
+                                            if !button.is_brightness() {
+                                                toggle_mute();
+                                            }
+                                        }
+                                        0 => {
+                                            if !moved {
+                                                let is_bright = button.is_brightness();
+                                                let frac = layers[active_layer]
+                                                    .button_geom(width, btn)
+                                                    .map(|(le, bw)| {
+                                                        ((down_x - le - 42.0) / (bw - 130.0))
+                                                            .clamp(0.0, 1.0)
+                                                    });
+                                                if let Some(frac) = frac {
+                                                    if is_bright {
+                                                        backlight::set_display_brightness(frac);
+                                                    } else {
+                                                        set_volume_pct(frac * 100.0);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                continue;
+                            }
                             if !touches.contains_key(&up.seat_slot()) {
                                 continue;
                             }
