@@ -1163,6 +1163,10 @@ fn unmute() {
     let _ = wpctl(&["set-mute", "@DEFAULT_AUDIO_SINK@", "0"]);
 }
 
+fn mute() {
+    let _ = wpctl(&["set-mute", "@DEFAULT_AUDIO_SINK@", "1"]);
+}
+
 fn emit<F>(uinput: &mut UInputHandle<F>, ty: EventKind, code: u16, value: i32)
 where
     F: AsRawFd,
@@ -1491,9 +1495,14 @@ fn real_main(drm: &mut DrmBackend) {
                                             last_vol_set = Instant::now();
                                             if button.is_brightness() {
                                                 backlight::set_display_brightness(frac);
+                                            } else if frac <= 0.0 {
+                                                // sliding to zero mutes
+                                                mute();
+                                                button.set_slider_muted(true);
+                                                set_volume_pct(0.0);
                                             } else {
                                                 // dragging up from mute unmutes
-                                                if button.slider_muted() && frac > 0.0 {
+                                                if button.slider_muted() {
                                                     unmute();
                                                     button.set_slider_muted(false);
                                                 }
@@ -1555,8 +1564,15 @@ fn real_main(drm: &mut DrmBackend) {
                                                 if let Some(frac) = frac {
                                                     if is_bright {
                                                         backlight::set_display_brightness(frac);
+                                                    } else if frac <= 0.0 {
+                                                        // tapping the far left mutes
+                                                        mute();
+                                                        layers[active_layer].buttons[btn]
+                                                            .1
+                                                            .set_slider_muted(true);
+                                                        set_volume_pct(0.0);
                                                     } else {
-                                                        if was_muted && frac > 0.0 {
+                                                        if was_muted {
                                                             unmute();
                                                             layers[active_layer].buttons[btn]
                                                                 .1
